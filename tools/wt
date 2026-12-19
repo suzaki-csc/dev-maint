@@ -1,0 +1,774 @@
+#!/usr/bin/env bash
+# wt — multi-repo / multi-worktree helper (macOS 標準の bash 3.2 でも動く)
+#
+#   wt init                      repos.json のリポジトリを repos/ に clone
+#   wt repos [-H] [-f]           repos.json の repo と clone 状況を表で一覧 (STATE: cloned / not-cloned / broken / orphan。
+#                                -H: ヘッダなし, -f: 先に fetch して、pull が必要か (behind:N) を最新の状態で判定)
+#   wt repos pull [all|repo...]  repos/ の clone を git pull --ff-only で最新にする (all または repo 省略で全部)。
+#                                未 clone と、base 以外のブランチにいる clone は飛ばす。1 件でも失敗したら、終了コードは 1
+#   wt repos prune [-n] [repo]...  repos.json に載っていない clone (orphan) を repos/ から消す (repo 省略で全部の orphan。
+#                                -n: 消さずに、対象を表示するだけ)。中身のチェックはしない
+#   wt new [--only] <task> <repo|project>...
+#                                work/<task>/ に各 repo の worktree と .code-workspace を作る。同じ project の repo も
+#                                一緒に作る (--only: 渡した repo だけ。project 名を渡すと、その全メンバー)
+#   wt add [--only] <task> <repo|project>...
+#                                既存タスクに repo を追加 (project の扱いは new と同じ。作成済みの repo は飛ばす)
+#   wt ls [-H]                   worktree と状態 (dirty / unpushed) を表で一覧 (-H: ヘッダなし。awk 向け)
+#   wt open <task>               VS Code でタスクの workspace を開く
+#   wt claude [-n] [--only] [--desktop] <task> [repo] [-- <claude の引数>...]
+#                                repo の worktree で Claude Code を起動し、同じタスクの他の worktree を --add-dir で足す。
+#                                タスクや worktree が無ければ、先に作る (wt new / wt add と同じ)。メモリは起動した repo のものだけが使われる
+#                                (--only: 他の worktree を作らず・足さない, -n: 起動せず、コマンドを表示するだけ,
+#                                 --desktop: ターミナルではなく Claude Desktop で開き、左のセッション一覧に出す。--add-dir は渡せないので、
+#                                 他の worktree は、起動する worktree の .claude/settings.local.json に書いて足す。jq が必要)
+#   wt rm [-f] [-k] <task>       worktree を安全に削除 (-f: 変更があっても削除, -k: ブランチを残す)
+#
+# 設定 (環境変数、または ~/.config/wt/config に書く):
+#   DEV_ROOT       既定 ~/dev ($DEV_ROOT/{repos,work,tools,templates,repos.json})。repos.json の読み取りに jq が必要
+#   BRANCH_PREFIX  ブランチ名の接頭辞 (例: "k.suzaki/")。ディレクトリ名には付かない
+#   PORT_START / PORT_STEP   タスクごとのポート帯の開始値と幅 (既定 4000 / 10)
+set -euo pipefail
+
+WT_CONFIG="${WT_CONFIG:-$HOME/.config/wt/config}"
+if [ -f "$WT_CONFIG" ]; then . "$WT_CONFIG"; fi
+
+DEV_ROOT="${DEV_ROOT:-$HOME/dev}"
+BRANCH_PREFIX="${BRANCH_PREFIX:-}"
+PORT_START="${PORT_START:-4000}"
+PORT_STEP="${PORT_STEP:-10}"
+
+REPOS_DIR="$DEV_ROOT/repos"
+WORK_DIR="$DEV_ROOT/work"
+REPOS_JSON="$DEV_ROOT/repos.json"
+TEMPLATES_DIR="$DEV_ROOT/templates"
+
+die()  { echo "wt: $*" >&2; exit 1; }
+warn() { echo "wt: warning: $*" >&2; }
+info() { echo "==> $*"; }
+
+# ---------- repos.json ----------
+# 形式: {"projects": {"<project>": ["<repo>", ...]},
+#        "repos": {"<name>": {"url": "...", "base": "main", "setup": ["cmd", ...], "copy": ["path", ...]}}}
+#   url 必須 / base 省略可 (origin/HEAD) / setup, copy 省略可 (文字列 1 つでも配列でもよい)
+#   projects 省略可。同じ project の repo は、wt new / wt add で一緒に worktree が作られる
+need_config() {
+  local bad prog
+  command -v jq >/dev/null 2>&1 || die "jq が必要です (brew install jq)"
+  if [ ! -f "$REPOS_JSON" ]; then
+    if [ -f "$DEV_ROOT/repos.conf" ]; then
+      die "repos.conf は廃止されました。$REPOS_JSON に移行してください (docs/wt.md の「repos.json」を参照)"
+    fi
+    die "repos.json がありません: $REPOS_JSON"
+  fi
+  # 不正な JSON のとき jq 自身のエラー (行・桁つき) がそのまま表示される
+  jq -e '.repos | type == "object"' "$REPOS_JSON" >/dev/null \
+    || die "repos.json の形式が不正です。トップレベルに \"repos\" オブジェクトが必要です: $REPOS_JSON"
+  bad=$(jq -r '.repos | keys[] | select((test("^[A-Za-z0-9._-]+$") | not) or startswith("."))' "$REPOS_JSON")
+  [ -z "$bad" ] || die "repos.json の repo 名に使えない文字があります: $bad (英数字と . _ - のみ。先頭の . も不可)"
+
+  # projects: project 名 → repo 名の配列。repo は複数の project に入ってよい
+  jq -e '(.projects // {}) | type == "object"' "$REPOS_JSON" >/dev/null \
+    || die "repos.json の \"projects\" は、project 名 → repo 名の配列 のオブジェクトにしてください"
+  IFS= read -r -d '' prog <<'EOF' || true
+(.projects // {}) as $p | .repos as $r |
+(
+  ($p | to_entries[] | select((.value | type) != "array" or ((.value | map(type == "string") | all) | not)) | "  - project \(.key): 値は repo 名の文字列の配列にしてください"),
+  ($p | to_entries[] | .key as $k | (.value | if type == "array" then .[] else empty end) | select(type == "string" and $r[.] == null) | "  - project \($k): repos に無い repo \(.)"),
+  ($p | keys[] | select($r[.] != null) | "  - project 名が repo 名と同じです: \(.)"),
+  ($p | keys[] | select((test("^[A-Za-z0-9._-]+$") | not) or startswith(".")) | "  - project 名に使えない文字があります: \(.)")
+)
+EOF
+  bad=$(jq -r "$prog" "$REPOS_JSON")
+  [ -z "$bad" ] || die "repos.json の projects に問題があります:
+$bad"
+}
+
+repo_known() { # <name>
+  jq -e --arg n "$1" '.repos[$n] | type == "object"' "$REPOS_JSON" >/dev/null 2>&1
+}
+
+repo_str() { # <name> <key>  -> 文字列 (無ければ空)
+  jq -r --arg n "$1" --arg k "$2" '.repos[$n][$k] // "" | tostring' "$REPOS_JSON"
+}
+
+repo_list() { # <name> <key>  -> 1 要素 1 行 (文字列 1 つでも配列でも可)
+  jq -r --arg n "$1" --arg k "$2" '(.repos[$n][$k] // []) | if type == "array" then .[] else . end | tostring' "$REPOS_JSON"
+}
+
+project_known() { # <name>
+  jq -e --arg n "$1" '(.projects // {})[$n] | type == "array"' "$REPOS_JSON" >/dev/null 2>&1
+}
+
+project_members() { # <project>  -> 1 行 1 repo
+  jq -r --arg n "$1" '(.projects // {})[$n][]' "$REPOS_JSON"
+}
+
+project_of() { # <repo>  -> repo が入っている project 名 (1 行 1 つ。無ければ空)
+  jq -r --arg r "$1" '(.projects // {}) | to_entries[] | select(.value | index($r)) | .key' "$REPOS_JSON"
+}
+
+list_has() { # <改行区切りの一覧> <名前>
+  case $'\n'"$1"$'\n' in *$'\n'"$2"$'\n'*) return 0 ;; esac
+  return 1
+}
+
+# wt new / wt add に渡された名前 (repo 名または project 名) を、worktree を作る repo の一覧に展開する。
+# 1 行 1 repo、重複なし、渡した順。repo 名なら同じ project の他の repo も足す (only=1 なら足さない)。
+# 複数の project に入っている repo は、どれを足すか決められないので、その repo だけにする (project 名を渡せば全メンバー)。
+# project 名なら全メンバー。展開で足した repo のうち、タスクに作成済みのものは飛ばす。
+resolve_repos() { # <task_dir> <only 0|1> <name>...
+  local dir="$1" only="$2" n m proj out=""
+  shift 2
+  for n in "$@"; do
+    if project_known "$n"; then
+      for m in $(project_members "$n"); do
+        if [ -e "$dir/$m" ] || list_has "$out" "$m"; then continue; fi
+        out="$out$m"$'\n'
+      done
+    else
+      if ! list_has "$out" "$n"; then out="$out$n"$'\n'; fi
+      if [ "$only" -eq 0 ]; then
+        proj=$(project_of "$n")
+        case "$proj" in
+          *$'\n'*)
+            echo "==> $n は複数の project ($(printf '%s' "$proj" | paste -sd, - | sed 's/,/, /g')) に入っているので、同じ project の repo は追加しません (全メンバーなら project 名を渡します)" >&2
+            proj="" ;;
+        esac
+        if [ -n "$proj" ]; then
+          for m in $(project_members "$proj"); do
+            if [ "$m" = "$n" ] || [ -e "$dir/$m" ] || list_has "$out" "$m"; then continue; fi
+            echo "==> $n と同じ project ($proj) の $m も追加します (単独にするなら --only)" >&2
+            out="$out$m"$'\n'
+          done
+        fi
+      fi
+    fi
+  done
+  printf '%s' "$out"
+}
+
+base_branch() { # <name>
+  local b
+  b=$(repo_str "$1" base)
+  if [ -z "$b" ]; then
+    b=$(git -C "$REPOS_DIR/$1" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##') || true
+  fi
+  echo "${b:-main}"
+}
+
+# ---------- task ----------
+valid_task() {
+  case "$1" in
+    ''|-*|*[!A-Za-z0-9._-]*|*..*) return 1 ;;
+  esac
+}
+
+branch_name() { echo "${BRANCH_PREFIX}$1"; }
+
+task_port() { # <task_dir>
+  grep '^WT_PORT_BASE=' "$1/.wt.env" | cut -d= -f2
+}
+
+alloc_port_base() {
+  local n=0 base used f
+  while :; do
+    base=$((PORT_START + n * PORT_STEP))
+    used=0
+    for f in "$WORK_DIR"/*/.wt.env; do
+      [ -f "$f" ] || continue
+      if grep -qx "WT_PORT_BASE=$base" "$f"; then used=1; break; fi
+    done
+    if [ "$used" -eq 0 ]; then echo "$base"; return; fi
+    n=$((n + 1))
+  done
+}
+
+write_task_env() { # <task_dir> <task> <port_base>
+  local dir="$1" task="$2" base="$3" proj
+  proj=$(printf 'wt-%s' "$task" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_-' '-')
+  cat > "$dir/.wt.env" <<EOF
+WT_TASK=$task
+WT_PORT_BASE=$base
+COMPOSE_PROJECT_NAME=$proj
+EOF
+  cat > "$dir/.envrc" <<'EOF'
+# wt が生成。direnv を使う場合は一度だけ `direnv allow` する
+dotenv .wt.env
+EOF
+}
+
+write_workspace() { # <task_dir> <task>
+  local dir="$1" task="$2" tpl="$TEMPLATES_DIR/workspace.code-workspace.tmpl"
+  local folders="" sub name n color content
+  local palette=("#1f6feb" "#8957e5" "#bf3989" "#d1242f" "#bc4c00" "#9a6700" "#1a7f37" "#0e7490")
+  [ -f "$tpl" ] || die "テンプレートがありません: $tpl (setup.sh を実行してください)"
+
+  for sub in "$dir"/*/; do
+    [ -e "${sub}.git" ] || continue
+    name=$(basename "$sub")
+    if [ -n "$folders" ]; then folders="$folders,"$'\n'; fi
+    folders="$folders    { \"name\": \"$name\", \"path\": \"$name\" }"
+  done
+
+  n=$(printf '%s' "$task" | cksum | cut -d' ' -f1)
+  color="${palette[$((n % 8))]}"
+
+  content=$(cat "$tpl")
+  content=${content//__TASK__/$task}
+  content=${content//__COLOR__/$color}
+  content=${content//__FOLDERS__/$folders}
+  printf '%s\n' "$content" > "$dir/$task.code-workspace"
+}
+
+worktree_flags() { # <worktree path> -> "dirty unpushed" のうち該当するもの
+  local out="" ahead
+  if [ -n "$(git -C "$1" status --porcelain 2>/dev/null)" ]; then out="$out dirty"; fi
+  ahead=$(git -C "$1" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)
+  if [ "$ahead" -gt 0 ]; then out="$out unpushed"; fi
+  echo "${out# }"
+}
+
+# ---------- worktree 作成 ----------
+add_repo() { # <task_dir> <task> <repo>  (失敗は戻り値で返す)
+  local dir="$1" task="$2" name="$3"
+  local main="$REPOS_DIR/$name" path="$dir/$name"
+  local branch base cmdline f
+
+  repo_known "$name" || { warn "repos.json に未登録: $name"; return 1; }
+  git -C "$main" rev-parse --git-dir >/dev/null 2>&1 || { warn "未 clone: $name (wt init を実行)"; return 1; }
+  [ ! -e "$path" ] || { warn "既に存在します: $path"; return 1; }
+
+  branch=$(branch_name "$task")
+  base=$(base_branch "$name")
+
+  info "$name: fetch"
+  git -C "$main" fetch --prune origin >/dev/null 2>&1 || warn "$name: fetch に失敗 (手元の状態で続行)"
+
+  info "$name: worktree add ($branch)"
+  if git -C "$main" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$main" worktree add "$path" "$branch" || return 1
+  elif git -C "$main" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    git -C "$main" worktree add --track -b "$branch" "$path" "origin/$branch" || return 1
+  else
+    git -C "$main" show-ref --verify --quiet "refs/remotes/origin/$base" \
+      || { warn "$name: origin/$base がありません"; return 1; }
+    git -C "$main" worktree add --no-track -b "$branch" "$path" "origin/$base" || return 1
+  fi
+
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ -f "$main/$f" ]; then
+      mkdir -p "$(dirname "$path/$f")"
+      cp -p "$main/$f" "$path/$f" && info "$name: $f をコピー" || warn "$name: $f のコピーに失敗"
+    else
+      warn "$name: $f が本体にありません (コピーをスキップ)"
+    fi
+  done <<< "$(repo_list "$name" copy)"
+
+  # setup は上から順に実行し、失敗したらその repo の残りは実行しない
+  while IFS= read -r cmdline; do
+    [ -n "$cmdline" ] || continue
+    info "$name: $cmdline"
+    if ! ( cd "$path" && WT_TASK="$task" WT_PORT_BASE="$(task_port "$dir")" bash -c "$cmdline" </dev/null ); then
+      warn "$name: セットアップコマンドが失敗しました (worktree は作成済み。残りのコマンドは実行しません): $cmdline"
+      break
+    fi
+  done <<< "$(repo_list "$name" setup)"
+}
+
+add_repos() { # <task_dir> <task> <repo>...
+  local dir="$1" task="$2" r failed=""
+  shift 2
+  for r in "$@"; do
+    if ! add_repo "$dir" "$task" "$r"; then failed="$failed $r"; fi
+  done
+  write_workspace "$dir" "$task"
+  info "workspace: $dir/$task.code-workspace"
+  if [ -n "$failed" ]; then warn "失敗した repo:$failed"; return 1; fi
+}
+
+# ---------- commands ----------
+cmd_init() {
+  local name url
+  need_config
+  mkdir -p "$REPOS_DIR"
+  # repo 名は need_config で空白を含まないことを確認済み
+  for name in $(jq -r '.repos | keys_unsorted[]' "$REPOS_JSON"); do
+    url=$(repo_str "$name" url)
+    if [ -z "$url" ]; then warn "$name: url が未設定"; continue; fi
+    if [ -d "$REPOS_DIR/$name/.git" ]; then
+      info "$name: clone 済み"
+    else
+      info "$name: clone $url"
+      git clone "$url" "$REPOS_DIR/$name" </dev/null || warn "$name: clone に失敗"
+    fi
+  done
+}
+
+cmd_repos_pull() { # base clone を pull --ff-only で最新にする。引数なし、または all なら repos.json の全 repo
+  local names=() name d base branch before after n=0 failed=0 out
+  need_config
+  # all は「全 repo」の意味 (repo 名を省略しても同じ)。repos.json に all という名前の repo があると、どちらか分からないので止める
+  for name in "$@"; do
+    [ "$name" = all ] || continue
+    [ $# -eq 1 ] || die "all は、他の repo 名と一緒には指定できません"
+    ! repo_known all || die "repos.json に all という名前の repo があるため、all は使えません (repo 名を省略すれば、全 repo が対象です)"
+    set --
+    break
+  done
+  if [ $# -gt 0 ]; then
+    for name in "$@"; do
+      repo_known "$name" || die "repos.json に未登録: $name"
+      names+=("$name")
+    done
+  else
+    for name in $(jq -r '.repos | keys_unsorted[]' "$REPOS_JSON"); do names+=("$name"); done
+  fi
+  [ "${#names[@]}" -gt 0 ] || die "repo がありません"
+  for name in "${names[@]}"; do
+    d="$REPOS_DIR/$name"
+    if [ ! -e "$d" ]; then
+      printf '%-30s %-11s %s\n' "$name" skipped "未 clone です (wt init)"; continue
+    fi
+    if ! git -C "$d" rev-parse --git-dir >/dev/null 2>&1; then
+      printf '%-30s %-11s %s\n' "$name" skipped "git リポジトリではありません"; continue
+    fi
+    base=$(base_branch "$name")
+    branch=$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
+    if [ "$branch" != "$base" ]; then
+      # 本体の clone は base ブランチのままにしておく場所。別のブランチは触らない
+      printf '%-30s %-11s %s\n' "$name" skipped "base ($base) ではなく $branch にいます"; continue
+    fi
+    before=$(git -C "$d" rev-parse HEAD)
+    # 認証待ちで止まらないよう、プロンプトは出さずに失敗させる
+    if out=$(GIT_TERMINAL_PROMPT=0 git -C "$d" pull --ff-only 2>&1); then
+      after=$(git -C "$d" rev-parse HEAD)
+      if [ "$before" = "$after" ]; then
+        printf '%-30s %-11s %s\n' "$name" up-to-date "-"
+      else
+        printf '%-30s %-11s %s\n' "$name" updated "$(git -C "$d" rev-list --count "$before..$after") commits"
+        n=$((n + 1))
+      fi
+    else
+      printf '%-30s %-11s %s\n' "$name" failed "git pull --ff-only に失敗しました"
+      printf '%s\n' "$out" | sed 's/^/    /' >&2
+      failed=$((failed + 1))
+    fi
+  done
+  [ "$failed" -eq 0 ] || die "$failed 件の repo で pull に失敗しました (更新: $n 件)"
+}
+
+cmd_repos_prune() { # repos.json に載っていない clone (orphan) を repos/ から消す。repos/ は作業場所ではないので、中身のチェックはしない
+  local dry=0 names=() name d
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--dry-run) dry=1 ;;
+      -*) die "usage: wt repos prune [-n] [repo]..." ;;
+      *)  names+=("$1") ;;
+    esac
+    shift
+  done
+  need_config
+  if [ "${#names[@]}" -gt 0 ]; then
+    for name in "${names[@]}"; do
+      [ -d "$REPOS_DIR/$name" ] || die "repos/ にありません: $name"
+      ! repo_known "$name" || die "repos.json に載っている repo は消せません: $name"
+    done
+  else
+    for d in "$REPOS_DIR"/*/; do
+      [ -d "$d" ] || continue
+      name=$(basename "$d")
+      repo_known "$name" || names+=("$name")
+    done
+  fi
+  if [ "${#names[@]}" -eq 0 ]; then echo "orphan はありません"; return 0; fi
+  for name in "${names[@]}"; do
+    if [ "$dry" -eq 1 ]; then
+      printf '%-30s %s\n' "$name" "would-remove"
+    else
+      rm -rf "${REPOS_DIR:?}/$name"
+      printf '%-30s %s\n' "$name" "removed"
+    fi
+  done
+}
+
+cmd_repos() { # 1 repo = 1 行。空欄を作らない (無ければ "-") ので awk でそのまま分割できる
+  if [ "${1:-}" = "pull" ]; then shift; cmd_repos_pull "$@"; return; fi
+  if [ "${1:-}" = "prune" ]; then shift; cmd_repos_prune "$@"; return; fi
+  local header=1 fetch=0 name url d state branch flags rows="" tab=$'\t' missing=0
+  local base behind fetch_failed hints=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -H|--no-header) header=0 ;;
+      -f|--fetch)     fetch=1 ;;
+      *) die "usage: wt repos [-H] [-f] | wt repos pull [all|repo...] | wt repos prune [-n] [repo...]" ;;
+    esac
+    shift
+  done
+  need_config
+  if [ "$header" -eq 1 ]; then rows="REPO${tab}STATE${tab}BRANCH${tab}STATUS${tab}URL"$'\n'; fi
+
+  # repos.json に載っている repo (repo 名は need_config で空白を含まないことを確認済み)
+  for name in $(jq -r '.repos | keys_unsorted[]' "$REPOS_JSON"); do
+    url=$(repo_str "$name" url)
+    d="$REPOS_DIR/$name"
+    branch="-"; flags=""
+    if [ ! -e "$d" ]; then
+      state="not-cloned"; missing=$((missing + 1))
+    elif git -C "$d" rev-parse --git-dir >/dev/null 2>&1; then
+      state="cloned"
+      branch=$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
+      flags=$(worktree_flags "$d")
+      # -f: 先に fetch して origin の最新と比べる。認証待ちで止まらないよう、プロンプトは出さずに失敗させる
+      fetch_failed=0
+      if [ "$fetch" -eq 1 ] && ! GIT_TERMINAL_PROMPT=0 git -C "$d" fetch --prune origin >/dev/null 2>&1; then
+        fetch_failed=1
+      fi
+      base=$(base_branch "$name")
+      if [ "$branch" != "$base" ]; then
+        # 本体の clone は base ブランチのままにしておく場所。ずれていたら知らせる
+        flags="$flags off-base"
+      else
+        # origin/<base> にあって手元に無い commit の数 (fetch 済みの情報で数える。pull が必要かどうか)
+        behind=$(git -C "$d" rev-list --count "HEAD..origin/$base" 2>/dev/null || echo 0)
+        if [ "$behind" -gt 0 ]; then flags="$flags behind:$behind"; fi
+      fi
+      if [ "$fetch_failed" -eq 1 ]; then flags="$flags fetch-failed"; fi
+      flags=${flags# }
+      flags=${flags// /,}
+    else
+      state="broken"
+    fi
+    rows="$rows${name}${tab}${state}${tab}${branch}${tab}${flags:--}${tab}${url:--}"$'\n'
+  done
+
+  # repos/ にあるが repos.json に載っていないもの
+  for d in "$REPOS_DIR"/*/; do
+    [ -d "$d" ] || continue
+    name=$(basename "$d")
+    if ! repo_known "$name"; then rows="$rows${name}${tab}orphan${tab}-${tab}-${tab}-"$'\n'; fi
+  done
+
+  printf '%s' "$rows" | column -t -s "$tab"
+
+  # 案内は stderr に出す。表の行の続きに見えないよう、空行で区切る
+  if [ "$missing" -gt 0 ]; then hints="${hints}未 clone が $missing 件あります。wt init で clone できます"$'\n'; fi
+  if [ -n "$hints" ]; then
+    echo >&2
+    printf '%s' "$hints" >&2
+  fi
+}
+
+cmd_new() {
+  local only=0 task dir r repos
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --only|-1) only=1 ;;
+      -*)        die "不明なオプション: $1" ;;
+      *)         break ;;
+    esac
+    shift
+  done
+  [ $# -ge 2 ] || die "usage: wt new [--only] <task> <repo|project>..."
+  need_config
+  task="$1"
+  shift
+  valid_task "$task" || die "タスク名に使えない文字があります: $task (英数字と . _ - のみ)"
+  dir="$WORK_DIR/$task"
+  [ ! -e "$dir" ] || die "既に存在します: $dir (repo の追加は wt add)"
+  for r in "$@"; do
+    if ! repo_known "$r" && ! project_known "$r"; then die "repos.json に未登録: $r"; fi
+  done
+  repos=$(resolve_repos "$dir" "$only" "$@")
+  [ -n "$repos" ] || die "worktree を作る repo がありません"
+
+  mkdir -p "$dir"
+  write_task_env "$dir" "$task" "$(alloc_port_base)"
+  # repo 名は空白を含まない (need_config で確認済み) ので、そのまま単語に分けてよい
+  # shellcheck disable=SC2086
+  add_repos "$dir" "$task" $repos || exit 1
+
+  echo
+  echo "ports : $(task_port "$dir") - $(( $(task_port "$dir") + PORT_STEP - 1 )) (.wt.env)"
+  echo "open  : wt open $task"
+  if command -v direnv >/dev/null 2>&1; then echo "direnv: (cd $dir && direnv allow)"; fi
+}
+
+cmd_add() {
+  local only=0 task dir r repos
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --only|-1) only=1 ;;
+      -*)        die "不明なオプション: $1" ;;
+      *)         break ;;
+    esac
+    shift
+  done
+  [ $# -ge 2 ] || die "usage: wt add [--only] <task> <repo|project>..."
+  need_config
+  task="$1"
+  shift
+  valid_task "$task" || die "不正なタスク名: $task"
+  dir="$WORK_DIR/$task"
+  [ -f "$dir/.wt.env" ] || die "タスクがありません: $task"
+  for r in "$@"; do
+    if ! repo_known "$r" && ! project_known "$r"; then die "repos.json に未登録: $r"; fi
+  done
+  repos=$(resolve_repos "$dir" "$only" "$@")
+  [ -n "$repos" ] || die "追加する repo がありません (すべて作成済みです)"
+  # shellcheck disable=SC2086
+  add_repos "$dir" "$task" $repos
+}
+
+cmd_ls() { # 1 worktree = 1 行。空欄を作らない (STATUS なしは "-") ので awk でそのまま分割できる
+  local header=1 d p base ports branch flags found=0 rows="" tab=$'\t'
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -H|--no-header) header=0 ;;
+      *) die "usage: wt ls [-H]" ;;
+    esac
+    shift
+  done
+  if [ "$header" -eq 1 ]; then rows="TASK${tab}PORTS${tab}REPO${tab}BRANCH${tab}STATUS"$'\n'; fi
+  for d in "$WORK_DIR"/*/; do
+    [ -f "${d}.wt.env" ] || continue
+    found=1
+    base=$(task_port "$d")
+    ports="$base-$((base + PORT_STEP - 1))"
+    for p in "$d"*/; do
+      [ -e "${p}.git" ] || continue
+      branch=$(git -C "$p" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
+      flags=$(worktree_flags "$p")
+      flags=${flags// /,}
+      rows="$rows$(basename "$d")${tab}${ports}${tab}$(basename "$p")${tab}${branch}${tab}${flags:--}"$'\n'
+    done
+  done
+  if [ "$found" -eq 0 ]; then echo "(タスクなし)"; return 0; fi
+  printf '%s' "$rows" | column -t -s "$tab"
+}
+
+cmd_open() {
+  [ $# -eq 1 ] || die "usage: wt open <task>"
+  local ws="$WORK_DIR/$1/$1.code-workspace"
+  [ -f "$ws" ] || die "workspace がありません: $ws"
+  command -v code >/dev/null 2>&1 \
+    || die "code コマンドがありません (VS Code: Cmd+Shift+P → Shell Command: Install 'code' command in PATH)"
+  code "$ws"
+}
+
+write_desktop_settings() { # <起動する worktree> <task> <port> [追加フォルダ...]: Desktop 用に .claude/settings.local.json へ書く
+  local primary="$1" task="$2" port="$3" f ex
+  shift 3
+  f="$primary/.claude/settings.local.json"
+  command -v jq >/dev/null 2>&1 || die "jq がありません (brew install jq)"
+  mkdir -p "$primary/.claude"
+  [ -s "$f" ] || echo '{}' > "$f"
+  jq empty "$f" 2>/dev/null || die "JSON として読めません: $f"
+  # 既にある設定は残す (追加フォルダは和集合)。WT_TASK と WT_PORT_BASE は、CLI 起動と同じく環境変数で渡す
+  jq --argjson dirs "$(jq -n '$ARGS.positional' --args ${1+"$@"})" \
+     --arg task "$task" --arg port "$port" --arg md "$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD" '
+    .permissions.additionalDirectories = (((.permissions.additionalDirectories // []) + $dirs) | unique)
+    | .env.WT_TASK = $task
+    | .env.WT_PORT_BASE = $port
+    | .env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD //= $md' "$f" > "$f.tmp" || die "書き込めません: $f"
+  mv "$f.tmp" "$f"
+  # 個人用の設定なので git に載せない (repo の .gitignore が無視していなければ、info/exclude に足す)
+  if ! git -C "$primary" check-ignore -q .claude/settings.local.json 2>/dev/null; then
+    ex=$(git -C "$primary" rev-parse --git-path info/exclude)
+    case "$ex" in /*) ;; *) ex="$primary/$ex" ;; esac
+    mkdir -p "$(dirname "$ex")"
+    echo '.claude/settings.local.json' >> "$ex"
+  fi
+}
+
+cmd_claude() { # タスクの repo の worktree で Claude Code を起動する (--desktop 以外は jq は要らない)
+  local only=0 dry=0 desk=0 only_opt="" task dir repo primary d name port names="" count=0 adds=() a
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --only|-1)   only=1 ;;
+      -n|--dry-run) dry=1 ;;
+      -d|--desktop) desk=1 ;;
+      -*)          die "不明なオプション: $1 (claude に渡す引数は、-- の後ろに書きます)" ;;
+      *)           break ;;
+    esac
+    shift
+  done
+  [ $# -ge 1 ] || die "usage: wt claude [-n] [--only] [--desktop] <task> [repo] [-- <claude の引数>...]"
+  task="$1"
+  shift
+  repo=""
+  if [ $# -gt 0 ] && [ "$1" != "--" ]; then repo="$1"; shift; fi
+  if [ $# -gt 0 ]; then
+    [ "$1" = "--" ] || die "usage: wt claude [-n] [--only] [--desktop] <task> [repo] [-- <claude の引数>...]"
+    shift
+  fi
+  # ここから先の "$@" は、claude にそのまま渡す引数
+
+  valid_task "$task" || die "不正なタスク名: $task"
+  dir="$WORK_DIR/$task"
+  if [ "$only" -eq 1 ]; then only_opt=" --only"; fi
+  # タスクや repo の worktree が無ければ、先に作る (wt new / wt add と同じ。project の repo も一緒に作る。--only なら単独)
+  if [ ! -f "$dir/.wt.env" ]; then
+    [ -n "$repo" ] || die "タスクがありません: $task (作るなら wt claude $task <repo>)"
+    if [ "$dry" -eq 1 ]; then
+      echo "# タスク $task が無いので、起動の前に作成します: wt new$only_opt $task $repo"
+      return 0
+    fi
+    if [ "$only" -eq 1 ]; then cmd_new --only "$task" "$repo"; else cmd_new "$task" "$repo"; fi
+    echo
+  elif [ -n "$repo" ] && [ ! -e "$dir/$repo/.git" ]; then
+    if [ "$dry" -eq 1 ]; then
+      echo "# $repo の worktree が無いので、起動の前に追加します: wt add$only_opt $task $repo"
+      return 0
+    fi
+    if [ "$only" -eq 1 ]; then cmd_add --only "$task" "$repo"; else cmd_add "$task" "$repo"; fi
+    echo
+  fi
+  for d in "$dir"/*/; do
+    [ -e "${d}.git" ] || continue
+    names="$names$(basename "$d") "
+    count=$((count + 1))
+  done
+  [ "$count" -gt 0 ] || die "タスク $task に worktree がありません"
+
+  if [ -z "$repo" ]; then
+    [ "$count" -eq 1 ] || die "どの repo の worktree で起動するか指定してください: wt claude $task <repo>  (ある repo: ${names% })"
+    repo="${names% }"
+  fi
+  if [ -n "$repo" ]; then
+    [ -e "$dir/$repo/.git" ] || die "タスク $task に $repo の worktree がありません (ある repo: ${names% })"
+    primary="$dir/$repo"
+  fi
+
+  # 同じタスクの他の worktree を足す (関連 repo を参照できるように)。メモリは起動した repo のものだけが使われる
+  if [ "$only" -eq 0 ]; then
+    for name in $names; do
+      if [ "$name" != "$repo" ]; then adds+=("$dir/$name"); fi
+    done
+  fi
+
+  port=$(task_port "$dir")
+  # --add-dir で足したフォルダの CLAUDE.md も読ませる (既定。0 にすれば読まない)
+  export CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD="${CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD:-1}"
+
+  # --desktop: ターミナルの claude ではなく、Claude Desktop (Code タブ) で、repo の worktree を開く。
+  # `claude --desktop` は、現在のフォルダで Desktop を開いて終わる (--add-dir やプロンプトは渡せない)。
+  # そこで、同じタスクの他の worktree は、起動する worktree の .claude/settings.local.json に書いて足す。
+  # メモリは起動した repo のもの (worktree は親 repo のメモリを共有する)
+  if [ "$desk" -eq 1 ]; then
+    if [ "$dry" -eq 1 ]; then
+      printf '# 書き込み: %s/.claude/settings.local.json (追加フォルダ: %s)\n' "$primary" "${adds[*]:-なし}"
+      printf 'cd %q && claude --desktop' "$primary"
+      for a in "$@"; do printf ' %q' "$a"; done
+      printf '\n'
+      return 0
+    fi
+    command -v claude >/dev/null 2>&1 || die "claude コマンドがありません"
+    write_desktop_settings "$primary" "$task" "$port" ${adds[@]+"${adds[@]}"}
+    info "Claude Desktop で開きます: $primary"
+    if [ "${#adds[@]}" -gt 0 ]; then
+      for a in "${adds[@]}"; do info "追加: $a"; done
+    fi
+    cd "$primary" || die "移動できません: $primary"
+    exec claude --desktop "$@"
+  fi
+
+  if [ "$dry" -eq 1 ]; then
+    printf 'cd %q &&\n' "$primary"
+    printf '  WT_TASK=%q WT_PORT_BASE=%q CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=%q \\\n' \
+      "$task" "$port" "$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
+    printf '  claude'
+    for a in "$@"; do printf ' %q' "$a"; done
+    if [ "${#adds[@]}" -gt 0 ]; then
+      printf ' --add-dir'
+      for a in "${adds[@]}"; do printf ' %q' "$a"; done
+    fi
+    printf '\n'
+    return 0
+  fi
+
+  command -v claude >/dev/null 2>&1 || die "claude コマンドがありません"
+  info "起動場所: $primary"
+  if [ "${#adds[@]}" -gt 0 ]; then
+    for a in "${adds[@]}"; do info "追加: $a"; done
+  fi
+  cd "$primary" || die "移動できません: $primary"
+  export WT_TASK="$task" WT_PORT_BASE="$port"
+  # --add-dir は複数のフォルダを取る形式なので、後ろに引数を置かないよう、最後に付ける
+  if [ "${#adds[@]}" -gt 0 ]; then exec claude "$@" --add-dir "${adds[@]}"; fi
+  exec claude "$@"
+}
+
+cmd_rm() {
+  local force=0 keep=0 task dir p name main br flags problems=0 failed=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -f|--force)       force=1 ;;
+      -k|--keep-branch) keep=1 ;;
+      -*)               die "不明なオプション: $1" ;;
+      *)                break ;;
+    esac
+    shift
+  done
+  [ $# -eq 1 ] || die "usage: wt rm [-f] [-k] <task>"
+  task="$1"
+  valid_task "$task" || die "不正なタスク名: $task"
+  dir="$WORK_DIR/$task"
+  [ -f "$dir/.wt.env" ] || die "タスクがありません: $task"
+
+  # 何かを消す前に、全 worktree の状態を確認する
+  for p in "$dir"/*/; do
+    [ -e "${p}.git" ] || continue
+    flags=$(worktree_flags "$p")
+    if [ -n "$flags" ]; then echo "  $(basename "$p"): $flags"; problems=1; fi
+  done
+  if [ "$problems" -eq 1 ] && [ "$force" -eq 0 ]; then
+    die "未コミット/未 push の変更があります。破棄してよければ -f を付けてください"
+  fi
+
+  for p in "$dir"/*/; do
+    [ -e "${p}.git" ] || continue
+    p="${p%/}"
+    name=$(basename "$p")
+    main="$REPOS_DIR/$name"
+    br=$(git -C "$p" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+
+    info "$name: worktree remove"
+    if [ "$force" -eq 1 ]; then
+      git -C "$main" worktree remove --force "$p" || { warn "$name: 削除に失敗"; failed=1; continue; }
+    else
+      git -C "$main" worktree remove "$p" || { warn "$name: 削除に失敗"; failed=1; continue; }
+    fi
+    git -C "$main" worktree prune
+
+    if [ "$keep" -eq 0 ] && [ -n "$br" ] && [ "$br" = "$(branch_name "$task")" ]; then
+      if git -C "$main" branch -d "$br" >/dev/null 2>&1; then
+        info "$name: branch $br を削除"
+      else
+        warn "$name: branch $br は未マージのため残しました (不要なら git branch -D $br)"
+      fi
+    fi
+  done
+
+  if [ "$failed" -eq 1 ]; then die "一部の worktree を削除できませんでした。タスクのディレクトリは残しています"; fi
+  rm -f "$dir/.wt.env" "$dir/.envrc" "$dir/$task.code-workspace" "$dir/.DS_Store"
+  rmdir "$dir" 2>/dev/null || warn "$dir に他のファイルが残っているため、ディレクトリは削除しませんでした"
+  info "タスク $task を削除しました"
+}
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+cmd="${1:-help}"
+if [ $# -gt 0 ]; then shift; fi
+case "$cmd" in
+  init) cmd_init "$@" ;;
+  repos|repo) cmd_repos "$@" ;;
+  new)  cmd_new "$@" ;;
+  add)  cmd_add "$@" ;;
+  ls)   cmd_ls "$@" ;;
+  open) cmd_open "$@" ;;
+  claude) cmd_claude "$@" ;;
+  rm)   cmd_rm "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac

@@ -1,0 +1,17 @@
+{
+  "projects": {
+    "shop": ["shop-app", "shop-infra"]
+  },
+  "repos": {
+    "shop-app": {
+      "url": "https://github.com/example-org/shop-app.git",
+      "base": "main",
+      "setup": ["cd api && pyenv install -s && poetry install"],
+      "copy": ["api/.env"]
+    },
+    "shop-infra": {
+      "url": "https://github.com/example-org/shop-infra.git",
+      "base": "main"
+    }
+  }
+}

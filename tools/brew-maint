@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# brew-maint — Mac の Homebrew を Brewfile で保守する (macOS 標準の bash 3.2 でも動く)
+#
+#   brew-maint dump [-n]                 Mac の状態 → Brewfile (npm は載せない)。差分があればバックアップを取って差し替える
+#   brew-maint update [-n]               Brewfile → Mac。brew update、未インストール分の導入、アップグレード
+#   brew-maint install-agent <dump|update> [-n]   自動実行する launchd エージェントを登録 (既定: dump は毎日 13:00、update は毎週月曜 13:30)
+#   brew-maint uninstall-agent <dump|update>       上記の登録を解除
+#   (-n / --dry-run: 何も書き換えず、何をするかだけ表示する。install-agent -n は plist を表示する)
+#
+# 設定 (環境変数、または ~/.config/brew-maint/config に書く):
+#   BREWFILE     対象の Brewfile (既定 ~/.Brewfile)
+#   IGNORE_FILE  update で除外するパッケージ名の一覧 (既定 ~/.config/brew-maint/ignore。1 行 1 名、# 以降はコメント)
+#   KEEP         dump が残すバックアップ世代数 (既定 10。~/.local/state/brew-maint/backups/)
+#   DUMP_SCHEDULE / UPDATE_SCHEDULE   install-agent の実行時刻 (既定 "13:00" = 毎日 / "Mon 13:30" = 毎週月曜)。変えたら install-agent をやり直す
+#   DUMP_OPTIONS dump が brew bundle dump に渡すオプション (既定 "--no-npm"。空にすると npm も載せる。例 "--no-npm --no-vscode")
+#   DEV_ROOT     既定 ~/dev。install-agent は $DEV_ROOT/tools/brew-maint (setup.sh が配置したコピー) を登録する
+set -euo pipefail
+
+BREW_MAINT_CONFIG="${BREW_MAINT_CONFIG:-$HOME/.config/brew-maint/config}"
+if [ -f "$BREW_MAINT_CONFIG" ]; then . "$BREW_MAINT_CONFIG"; fi
+
+BREWFILE="${BREWFILE:-$HOME/.Brewfile}"
+IGNORE_FILE="${IGNORE_FILE:-$HOME/.config/brew-maint/ignore}"
+KEEP="${KEEP:-10}"
+# npm のグローバルパッケージは載せない (nodenv などの Node バージョンごとに入るもので、Homebrew の管理外)。
+# 空にすると載る。空と未設定を区別するため :- ではなく - を使う
+DUMP_OPTIONS="${DUMP_OPTIONS-"--no-npm"}"
+# launchd の実行時刻。"13:00" は毎日、"Mon 13:30" のように曜日 (Sun..Sat) を付けると毎週。
+# plist に書き込まれるので、変えたら install-agent をやり直す。update は dump の 30 分後 (先に Brewfile が更新される)
+DUMP_SCHEDULE="${DUMP_SCHEDULE:-13:00}"
+UPDATE_SCHEDULE="${UPDATE_SCHEDULE:-Mon 13:30}"
+DEV_ROOT="${DEV_ROOT:-$HOME/dev}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/brew-maint"
+LABEL_PREFIX="local.brew-maint"
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+# launchd は PATH が最小限なので brew の場所を足しておく (末尾に足すので、先に PATH にある brew が優先される)
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+# brew update は update サブコマンドのときだけ明示的に行う。dump に最新のパッケージ情報は要らない
+export HOMEBREW_NO_AUTO_UPDATE=1
+
+die()  { echo "brew-maint: $*" >&2; exit 1; }
+warn() { echo "brew-maint: warning: $*" >&2; }
+info() { echo "==> $*"; }
+
+usage() { sed -n '2,/^[^#]/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; }
+
+need_brew() { command -v brew >/dev/null 2>&1 || die "brew が見つかりません"; }
+
+# ---------- dump: Mac の状態 → Brewfile ----------
+# 手動で brew install / uninstall した結果を Brewfile に反映する。除外リストは見ない (入っているものは全部載せる)
+cmd_dump() {
+  need_brew
+  info "brew-maint dump $(date '+%F %T')"   # launchd のログに実行ごとの日時を残す
+
+  # EXIT トラップは関数を抜けた後に動くので、tmp は local にしない
+  tmp="$(mktemp "${TMPDIR:-/tmp}/brew-maint.XXXXXX")"
+  trap 'rm -f "${tmp:-}"' EXIT
+  # DUMP_OPTIONS は意図的に引用符なしで展開する (空白区切りで複数のオプションを渡せる)
+  # shellcheck disable=SC2086
+  brew bundle dump --file="$tmp" --force $DUMP_OPTIONS
+
+  if [ -f "$BREWFILE" ] && diff -q "$BREWFILE" "$tmp" >/dev/null; then
+    info "Brewfile に変更なし: $BREWFILE"
+    return 0
+  fi
+  info "Brewfile の差分: $BREWFILE"
+  if [ -f "$BREWFILE" ]; then diff -u "$BREWFILE" "$tmp" || true; else cat "$tmp"; fi
+  if [ "$dry_run" -eq 1 ]; then info "dry-run のため書き換えていません"; return 0; fi
+
+  mkdir -p "$STATE_DIR/backups"
+  if [ -f "$BREWFILE" ]; then cp "$BREWFILE" "$STATE_DIR/backups/Brewfile.$(date +%Y%m%d-%H%M%S)"; fi
+  cp "$tmp" "$BREWFILE"
+  info "更新しました: $BREWFILE"
+  # 古いバックアップを間引く
+  ls -1t "$STATE_DIR/backups"/Brewfile.* 2>/dev/null | tail -n +"$((KEEP + 1))" | while read -r old; do rm -f "$old"; done
+}
+
+# ---------- update: Brewfile → Mac ----------
+# 除外リストの名前は、未インストールの導入には効かない (入れるだけ。上げないだけ)
+ignored_names() {
+  [ -f "$IGNORE_FILE" ] || return 0
+  sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$IGNORE_FILE" | grep -v '^$' || true
+}
+
+cmd_update() {
+  need_brew
+  [ -f "$BREWFILE" ] || die "Brewfile がありません: $BREWFILE (先に brew-maint dump)"
+  info "brew-maint update $(date '+%F %T')"
+
+  if [ "$dry_run" -eq 0 ]; then
+    info "brew update"
+    brew update
+    info "未インストール分の導入 (brew bundle install --no-upgrade)"
+    brew bundle install --no-upgrade --file="$BREWFILE"
+  else
+    info "未インストールのもの (brew bundle check)"
+    # 実際の導入 (--no-upgrade) と同じ基準で調べる。付けないと「更新待ち」まで未インストール扱いで表示される
+    brew bundle check --no-upgrade --verbose --file="$BREWFILE" || true
+  fi
+
+  # アップグレードは brew outdated から除外分を引いたものだけ (brew bundle に任せると除外できない)
+  local ignored name
+  local targets=() skipped=()
+  ignored="$(ignored_names)"
+  while read -r name; do
+    [ -n "$name" ] || continue
+    if printf '%s\n' "$ignored" | grep -qxF -- "$name"; then skipped+=("$name"); else targets+=("$name"); fi
+  done < <(brew outdated --quiet)
+
+  if [ "${#skipped[@]}" -gt 0 ]; then info "除外 (ignore): ${skipped[*]}"; fi
+  if [ "${#targets[@]}" -eq 0 ]; then info "アップグレード対象なし"; return 0; fi
+  if [ "$dry_run" -eq 1 ]; then
+    info "アップグレード予定: ${targets[*]}"
+    info "dry-run のため実行していません (brew update 前なので、最新の状態とは限りません)"
+    return 0
+  fi
+  info "brew upgrade ${targets[*]}"
+  brew upgrade "${targets[@]}"
+}
+
+# ---------- launchd ----------
+agent_job() { # <dump|update> を検証して、ラベルと plist のパスを決める
+  case "${1:-}" in
+    dump|update) ;;
+    *) die "対象を指定してください: brew-maint $cmd <dump|update>" ;;
+  esac
+  job="$1"
+  label="$LABEL_PREFIX.$job"
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+}
+
+# "[曜日 ]HH:MM" を検証して sched_weekday (空なら毎日) / sched_hour / sched_minute に分解する
+parse_schedule() {
+  local s="$1" wd="" hm
+  case "$s" in
+    *" "*) wd="${s%% *}"; hm="${s#* }" ;;
+    *) hm="$s" ;;
+  esac
+  case "$hm" in
+    [0-9]:[0-5][0-9]|[01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;;
+    *) die "スケジュールの時刻が不正です: \"$s\" (例: \"13:00\" = 毎日、\"Mon 13:30\" = 毎週月曜)" ;;
+  esac
+  sched_hour=$((10#${hm%%:*}))
+  sched_minute=$((10#${hm##*:}))
+  case "$(printf '%s' "$wd" | tr 'A-Z' 'a-z')" in
+    "") sched_weekday="" ;;
+    sun) sched_weekday=0 ;;
+    mon) sched_weekday=1 ;;
+    tue) sched_weekday=2 ;;
+    wed) sched_weekday=3 ;;
+    thu) sched_weekday=4 ;;
+    fri) sched_weekday=5 ;;
+    sat) sched_weekday=6 ;;
+    *) die "曜日が不正です: \"$wd\" (Sun / Mon / Tue / Wed / Thu / Fri / Sat)" ;;
+  esac
+  if [ -n "$wd" ]; then sched_when="毎週 $wd $hm"; else sched_when="毎日 $hm"; fi
+}
+
+render_plist() { # 標準出力に plist を出す (agent_job と parse_schedule の後に呼ぶ)
+  local wdkey=""
+  if [ -n "$sched_weekday" ]; then wdkey="<key>Weekday</key><integer>$sched_weekday</integer>"; fi
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array><string>$SELF</string><string>$job</string></array>
+  <!-- スリープ中に時刻を過ぎても、復帰後に実行される -->
+  <key>StartCalendarInterval</key>
+  <dict>$wdkey<key>Hour</key><integer>$sched_hour</integer><key>Minute</key><integer>$sched_minute</integer></dict>
+  <key>StandardOutPath</key><string>$STATE_DIR/$job.log</string>
+  <key>StandardErrorPath</key><string>$STATE_DIR/$job.log</string>
+</dict>
+</plist>
+EOF
+}
+
+cmd_install_agent() {
+  local arg schedule
+  agent_job "${1:-}"
+  shift
+  for arg in "$@"; do
+    case "$arg" in
+      -n|--dry-run) dry_run=1 ;;
+      *) die "unknown option: $arg" ;;
+    esac
+  done
+  if [ "$job" = dump ]; then schedule="$DUMP_SCHEDULE"; else schedule="$UPDATE_SCHEDULE"; fi
+  parse_schedule "$schedule"
+
+  if [ "$dry_run" -eq 1 ]; then
+    render_plist
+    info "dry-run のため登録していません: $plist ($sched_when に brew-maint $job)" >&2
+    return 0
+  fi
+  # launchd から呼ぶのは安定した場所のコピーにする (このフォルダを動かしても壊れない)
+  if [ "$SELF" != "$DEV_ROOT/tools/brew-maint" ]; then
+    warn "$SELF を登録します。配置済みのコピー ($DEV_ROOT/tools/brew-maint) ではありません。先に ./setup.sh を実行し、PATH 経由で brew-maint install-agent を実行するのがおすすめです"
+  fi
+  mkdir -p "$STATE_DIR" "$(dirname "$plist")"
+  render_plist > "$plist"
+  plutil -lint "$plist" >/dev/null || die "plist が不正です: $plist"
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  info "registered: $plist ($sched_when に brew-maint $job / log: $STATE_DIR/$job.log)"
+}
+
+cmd_uninstall_agent() {
+  agent_job "${1:-}"
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  rm -f "$plist"
+  info "removed: $plist"
+}
+
+# ---------- main ----------
+cmd="${1:-}"
+if [ $# -gt 0 ]; then shift; fi
+dry_run=0
+
+case "$cmd" in
+  dump|update)
+    for arg in "$@"; do
+      case "$arg" in
+        -n|--dry-run) dry_run=1 ;;
+        *) die "unknown option: $arg" ;;
+      esac
+    done
+    "cmd_$cmd"
+    ;;
+  install-agent)   cmd_install_agent "$@" ;;
+  uninstall-agent) cmd_uninstall_agent "$@" ;;
+  ""|-h|--help|help) usage ;;
+  *) die "unknown command: $cmd (brew-maint --help)" ;;
+esac

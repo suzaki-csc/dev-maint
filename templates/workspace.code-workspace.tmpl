@@ -1,0 +1,29 @@
+{
+  // wt が生成するタスク用 workspace のテンプレート。アンダースコア 2 つで囲んだ大文字の語は wt が
+  // 置換する (タスク名 / 色 / フォルダ一覧)。置換キーワードをコメント内に書かないこと
+  "folders": [
+__FOLDERS__
+  ],
+  "settings": {
+    // 複数ウィンドウを開いても見分けがつくよう、タスク名とタイトルバーの色を付ける
+    "window.title": "[__TASK__] ${rootName}${separator}${activeEditorShort}",
+    "workbench.colorCustomizations": {
+      "titleBar.activeBackground": "__COLOR__",
+      "titleBar.activeForeground": "#ffffff",
+      "titleBar.inactiveBackground": "__COLOR__99",
+      "titleBar.inactiveForeground": "#ffffffaa"
+    },
+    // worktree ごとに node_modules などが増えるため、ファイルウォッチ対象から外す
+    "files.watcherExclude": {
+      "**/node_modules/**": true,
+      "**/.venv/**": true,
+      "**/dist/**": true,
+      "**/.next/**": true,
+      "**/target/**": true,
+      "**/.git/objects/**": true
+    }
+  },
+  "extensions": {
+    "recommendations": ["eamodio.gitlens", "mhutchie.git-graph"]
+  }
+}
